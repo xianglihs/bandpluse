@@ -34,6 +34,18 @@ final class AuthKeyStore {
         return true
     }
 
+    /// 上次认证通过的那条通道，下次连上优先用它
+    var authChannelID: String? {
+        get { UserDefaults.standard.string(forKey: "BandPulse.authChannel") }
+        set {
+            if let newValue {
+                UserDefaults.standard.set(newValue, forKey: "BandPulse.authChannel")
+            } else {
+                UserDefaults.standard.removeObject(forKey: "BandPulse.authChannel")
+            }
+        }
+    }
+
     /// 上次试出来真能震的那条候选
     var workingCandidateID: String? {
         get { UserDefaults.standard.string(forKey: workingDefaults) }
