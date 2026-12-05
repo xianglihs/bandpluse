@@ -1,10 +1,12 @@
 import SwiftUI
+import UIKit
 
 struct ConnectView: View {
     @EnvironmentObject private var band: BandController
 
     @State private var keyText = AuthKeyStore.shared.storedKeyText
     @State private var showKey = false
+    @State private var copied = false
 
     var body: some View {
         ScrollView {
@@ -12,6 +14,7 @@ struct ConnectView: View {
                 header
                 deviceCard
                 identityCard
+                diagnosticCard
                 probeCard
                 Card {
                     VStack(alignment: .leading, spacing: 8) {
@@ -205,6 +208,40 @@ struct ConnectView: View {
                 Button("跳过这个通道剩下的组合") { band.skipCurrentChannel() }
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(.white.opacity(0.45))
+            }
+        }
+    }
+
+    private var diagnosticCard: some View {
+        Card {
+            VStack(alignment: .leading, spacing: 10) {
+                SectionTitle(text: "设备体检")
+                Text("服务 \(band.serviceCount) 个 · 特征值 \(band.characteristicCount) 个 · 候选认证通道 \(band.authCandidateCount) 条")
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(.white.opacity(0.55))
+
+                if !band.authChannelName.isEmpty {
+                    Text("认证通道：\(band.authChannelName)")
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(Color(red: 0.36, green: 0.86, blue: 0.72))
+                }
+
+                Text("这台手环到底给了哪些通道，全靠下面日志。连上之后点「复制全部日志」，把内容发我，我按真实结构改。")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.white.opacity(0.45))
+
+                HStack(spacing: 10) {
+                    BigButton(title: copied ? "已复制 ✓" : "复制全部日志",
+                              color: Color(red: 0.55, green: 0.72, blue: 1.0)) {
+                        UIPasteboard.general.string = band.buildReport()
+                        copied = true
+                        band.log("日志已复制，粘贴发出去就行")
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { copied = false }
+                    }
+                    BigButton(title: "重读服务", color: .white) {
+                        band.refreshServices()
+                    }
+                }
             }
         }
     }
