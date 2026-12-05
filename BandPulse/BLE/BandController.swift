@@ -72,11 +72,25 @@ final class BandController: NSObject, ObservableObject {
     @Published var isPlaying = false
     @Published var nowPlayingName: String?
 
+    // 诊断信息（给「设备体检」用）
+    @Published var gattReport: String = ""
+    @Published var serviceCount: Int = 0
+    @Published var characteristicCount: Int = 0
+    @Published var authCandidateCount: Int = 0
+    @Published var authChannelName: String = ""
+
     private var central: CBCentralManager!
     private var peripherals: [UUID: CBPeripheral] = [:]
     private var characteristics: [CBUUID: CBCharacteristic] = [:]
     private var writeCharacteristicByService: [CBUUID: CBCharacteristic] = [:]
     private var connectedPeripheral: CBPeripheral?
+
+    // 认证候选通道 + 握手状态
+    private var authCandidates: [CBCharacteristic] = []
+    private var authIndex = 0
+    private var currentAuthChar: CBCharacteristic?
+    private var authTimeout: DispatchWorkItem?
+    private var pendingServices = 0
 
     private var probeQueue: [VibrationCandidate] = []
     private var probeCursor = 0
@@ -133,20 +147,63 @@ final class BandController: NSObject, ObservableObject {
     }
 
     func authenticate() {
-        guard let key = AuthKeyStore.shared.authKey else {
+        guard AuthKeyStore.shared.authKey != nil else {
             authState = .noKey
             log("没有认证密钥，私有指令会被手环拒绝")
             return
         }
-        guard let auth = characteristics[BandUUID.auth], let peripheral = connectedPeripheral else {
+        guard !authCandidates.isEmpty else {
             authState = .failed
-            log("这台设备上没有认证通道，可能不是手环，或者固件把服务藏了")
+            log("没找到可用的认证通道（已扫 \(serviceCount) 个服务 / \(characteristicCount) 个特征值）")
+            log("点下面「复制全部日志」发我，我按这台手环真实的结构改")
             return
         }
         authState = .handshaking
-        let packet = Data([0x01, 0x08]) + key
-        write(packet, to: auth, on: peripheral)
-        log("发认证请求：\(packet.hexText)")
+        authIndex = 0
+        tryAuth(at: 0)
+    }
+
+    /// 按顺序挨个试候选认证通道
+    private func tryAuth(at index: Int) {
+        guard index < authCandidates.count else {
+            cancelAuthTimeout()
+            currentAuthChar = nil
+            authState = .failed
+            log("❌ 候选通道全试过了，没有一条通过。先在小米运动健康里断开手环，再回到这里重试")
+            return
+        }
+        guard let peripheral = connectedPeripheral else { return }
+        authIndex = index
+        let characteristic = authCandidates[index]
+        currentAuthChar = characteristic
+        if characteristic.properties.contains(.notify) || characteristic.properties.contains(.indicate) {
+            peripheral.setNotifyValue(true, for: characteristic)
+        }
+        write(Data([0x01, 0x00]), to: characteristic, on: peripheral)
+        log("认证尝试 \(index + 1)/\(authCandidates.count)：通道 \(short(characteristic.uuid)) → 01 00")
+        scheduleAuthTimeout()
+    }
+
+    private func scheduleAuthTimeout() {
+        cancelAuthTimeout()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            guard self.authState != .authenticated else { return }
+            self.log("通道 \(self.short(self.currentAuthChar?.uuid)) 没回话，换下一条")
+            self.tryAuth(at: self.authIndex + 1)
+        }
+        authTimeout = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5, execute: work)
+    }
+
+    private func cancelAuthTimeout() {
+        authTimeout?.cancel()
+        authTimeout = nil
+    }
+
+    private func short(_ uuid: CBUUID?) -> String {
+        guard let uuid else { return "?" }
+        return String(uuid.uuidString.prefix(8))
     }
 
     // MARK: - 指令试探
@@ -193,7 +250,11 @@ final class BandController: NSObject, ObservableObject {
         while probeCursor < probeQueue.count {
             let candidate = probeQueue[probeCursor]
             probeCursor += 1
-            guard let target = resolve(candidate.channel), let peripheral = connectedPeripheral else { continue }
+            guard let peripheral = connectedPeripheral else { return }
+            guard let target = resolve(candidate.channel) else {
+                log("跳过 \(candidate.channel.rawValue)：这台设备没有这个通道")
+                continue
+            }
             lastProbeCandidate = candidate
             probePositionText = "第 \(probeCursor)/\(probeQueue.count) 组 · \(candidate.channel.rawValue)"
             log("\(auto ? "下一组" : "试探") \(candidate.channel.rawValue) → \(candidate.payload.hexText)")
@@ -324,6 +385,7 @@ final class BandController: NSObject, ObservableObject {
 
     private func resolve(_ channel: VibrationCandidate.Channel) -> CBCharacteristic? {
         switch channel {
+        case .ias: return characteristics[BandUUID.alertLevel]
         case .alert02: return characteristics[BandUUID.alert02]
         case .alert05: return characteristics[BandUUID.alert05]
         case .chunked16: return characteristics[BandUUID.chunkedWrite]
@@ -439,7 +501,12 @@ extension BandController: CBCentralManagerDelegate {
         characteristics = [:]
         writeCharacteristicByService = [:]
         writableChannelNames = []
+        authCandidates = []
+        authCandidateCount = 0
+        currentAuthChar = nil
+        cancelAuthTimeout()
         authState = .unknown
+        authChannelName = ""
         state = .disconnected
         stopPlayback()
         log("连接断开了\(error == nil ? "" : "：\(error!.localizedDescription)")")
@@ -454,8 +521,17 @@ extension BandController: CBPeripheralDelegate {
             log("读服务失败：\(error.localizedDescription)")
             return
         }
-        guard let services = peripheral.services else { return }
-        log("发现 \(services.count) 个服务")
+        guard let services = peripheral.services, !services.isEmpty else {
+            log("一个服务都没读到 —— 手环这会儿可能正被小米运动健康连着，先把它断开")
+            return
+        }
+        serviceCount = services.count
+        characteristicCount = 0
+        characteristics = [:]
+        writeCharacteristicByService = [:]
+        writableChannelNames = []
+        pendingServices = services.count
+        log("读到 \(services.count) 个服务：" + services.map { short($0.uuid) }.joined(separator: " "))
         for service in services {
             peripheral.discoverCharacteristics(nil, for: service)
         }
@@ -464,10 +540,15 @@ extension BandController: CBPeripheralDelegate {
     func peripheral(_ peripheral: CBPeripheral,
                     didDiscoverCharacteristicsFor service: CBService,
                     error: Error?) {
-        guard let found = service.characteristics else { return }
         var names: [String] = writableChannelNames
+        let found = service.characteristics ?? []
+        var parts: [String] = []
+
         for characteristic in found {
             characteristics[characteristic.uuid] = characteristic
+            characteristicCount += 1
+            parts.append("\(short(characteristic.uuid))(\(props(characteristic.properties)))")
+
             let writable = characteristic.properties.contains(.write)
                 || characteristic.properties.contains(.writeWithoutResponse)
             if writable {
@@ -484,61 +565,215 @@ extension BandController: CBPeripheralDelegate {
             }
         }
         writableChannelNames = names.sorted()
+        log("· \(short(service.uuid)) [\(service.uuid.uuidString)]：\(parts.isEmpty ? "没有特征值" : parts.joined(separator: " "))")
 
-        if service.uuid == BandUUID.serviceFEE0 || service.uuid == BandUUID.serviceFEE1 {
-            log("\(service.uuid.uuidString.prefix(8)) 下有 \(found.count) 个特征值")
-        }
-
-        if characteristics[BandUUID.auth] != nil, authState != .authenticated, AuthKeyStore.shared.authKey != nil {
-            authenticate()
-        } else if AuthKeyStore.shared.authKey == nil {
-            authState = .noKey
-        }
-        if connectedPeripheral != nil { state = .ready }
+        pendingServices -= 1
+        finishDiscoveryIfNeeded()
     }
 
     func peripheral(_ peripheral: CBPeripheral,
                     didUpdateValueFor characteristic: CBCharacteristic,
                     error: Error?) {
         guard let data = characteristic.value, !data.isEmpty else { return }
-        logIncoming("\(characteristic.uuid.uuidString.prefix(8)) ← \(data.hexText)")
-        if characteristic.uuid == BandUUID.auth {
+        logIncoming("\(short(characteristic.uuid)) ← \(data.hexText)")
+        if isAuthCharacteristic(characteristic) {
             handleAuthResponse(data, peripheral: peripheral)
         }
+    }
+
+    /// 所有服务的特征值都读完了
+    private func finishDiscoveryIfNeeded() {
+        guard pendingServices <= 0 else { return }
+        pendingServices = 0
+        buildAuthCandidates()
+        if connectedPeripheral != nil { state = .ready }
+        log("服务读完了：\(serviceCount) 个服务 / \(characteristicCount) 个特征值 / 候选认证通道 \(authCandidates.count) 条")
+        if let first = authCandidates.first {
+            log("首选认证通道 \(short(first.uuid))（完整 UUID \(first.uuid.uuidString)）")
+        } else {
+            log("⚠️ 没匹配到认证通道，但上面已经把全部特征值列出来了")
+        }
+        gattReport = buildReport()
+
+        if AuthKeyStore.shared.authKey == nil {
+            authState = .noKey
+        } else if authState != .authenticated {
+            authenticate()
+        }
+    }
+
+    private func props(_ p: CBCharacteristicProperties) -> String {
+        var s = ""
+        if p.contains(.read) { s += "R" }
+        if p.contains(.write) { s += "W" }
+        if p.contains(.writeWithoutResponse) { s += "w" }
+        if p.contains(.notify) { s += "N" }
+        if p.contains(.indicate) { s += "I" }
+        return s.isEmpty ? "-" : s
     }
 }
 
 // MARK: - 认证握手
 
 extension BandController {
+    private func isAuthCharacteristic(_ characteristic: CBCharacteristic) -> Bool {
+        if let current = currentAuthChar, current.uuid == characteristic.uuid { return true }
+        return characteristic.uuid.uuidString.hasPrefix("00000009")
+    }
+
+    /// 从读到的服务里挑出所有可能是认证通道的
+    private func buildAuthCandidates() {
+        var list: [CBCharacteristic] = []
+
+        func add(_ candidate: CBCharacteristic) {
+            if !list.contains(where: { $0.uuid == candidate.uuid }) { list.append(candidate) }
+        }
+
+        // 1. 上次通过的通道优先
+        if let saved = AuthKeyStore.shared.authChannelID,
+           let uuid = UUID(uuidString: saved),
+           let known = characteristics[CBUUID(string: uuid.uuidString)] {
+            add(known)
+        }
+        // 2. 经典 00000009
+        if let classic = characteristics[BandUUID.auth] { add(classic) }
+        // 3. 任何 00000009 变体
+        for (_, characteristic) in characteristics where characteristic.uuid.uuidString.hasPrefix("00000009") {
+            add(characteristic)
+        }
+        // 4. 小米私有服务里「可写 + 可通知」的通道，按可能是认证通道的顺序排
+        let proprietary: Set<CBUUID> = [BandUUID.serviceFEE1, BandUUID.serviceFE95, BandUUID.serviceFEE0]
+        for (_, characteristic) in characteristics {
+            guard let service = characteristic.service, proprietary.contains(service.uuid) else { continue }
+            let writable = characteristic.properties.contains(.write)
+                || characteristic.properties.contains(.writeWithoutResponse)
+            let notify = characteristic.properties.contains(.notify)
+                || characteristic.properties.contains(.indicate)
+            guard writable && notify else { continue }
+            add(characteristic)
+        }
+        authCandidates = list
+        authCandidateCount = list.count
+    }
+
     private func handleAuthResponse(_ data: Data, peripheral: CBPeripheral) {
-        guard data.count >= 3, data[0] == 0x10, data[1] == 0x01 else {
-            authState = .failed
-            log("认证回了看不懂的包：\(data.hexText)")
+        guard data.count >= 3 else { return }
+        guard data[0] == 0x10 else {
+            log("认证通道回了非握手包：\(data.hexText)")
             return
         }
-        if data[2] == 0x01 {
+
+        switch data[1] {
+        case 0x01:
+            guard data[2] == 0x01, data.count >= 19 else {
+                log("握手第一步被拒：\(data.hexText)")
+                failAuthAndNext()
+                return
+            }
+            let challenge = data.subdata(in: 3..<19)
+            guard let key = AuthKeyStore.shared.authKey,
+                  let encrypted = AESECB.encrypt(challenge, key: key) else {
+                failAuthAndNext()
+                return
+            }
+            var packet = Data([0x02, 0x00])
+            packet.append(encrypted)
+            if let target = currentAuthChar { write(packet, to: target, on: peripheral) }
+            log("回第一段应答：02 00 + \(encrypted.hexText)")
+            scheduleAuthTimeout()
+
+        case 0x02:
+            guard data[2] == 0x01 else {
+                log("第二段被拒：\(data.hexText)")
+                failAuthAndNext()
+                return
+            }
             if data.count >= 19 {
-                // 手环给了 16 字节挑战值，加密后回给它
                 let challenge = data.subdata(in: 3..<19)
                 guard let key = AuthKeyStore.shared.authKey,
                       let encrypted = AESECB.encrypt(challenge, key: key) else {
-                    authState = .failed
-                    log("加密挑战值失败")
+                    failAuthAndNext()
                     return
                 }
-                var packet = Data([0x03, 0x08])
+                var packet = Data([0x03, 0x00])
                 packet.append(encrypted)
-                guard let auth = characteristics[BandUUID.auth] else { return }
-                write(packet, to: auth, on: peripheral)
-                log("回认证应答：\(packet.hexText)")
+                if let target = currentAuthChar { write(packet, to: target, on: peripheral) }
+                log("回第二段应答：03 00 + \(encrypted.hexText)")
+                scheduleAuthTimeout()
             } else {
-                authState = .authenticated
-                log("🔓 认证通过，私有指令通道开了")
+                markAuthenticated()
             }
-        } else {
-            authState = .failed
-            log("认证被拒（\(data.hexText)），密钥多半不对")
+
+        case 0x03:
+            if data[2] == 0x01 {
+                markAuthenticated()
+            } else {
+                log("第三段被拒：\(data.hexText)")
+                failAuthAndNext()
+            }
+
+        case 0x04:
+            log("手环拒绝了这条通道：\(data.hexText)")
+            failAuthAndNext()
+
+        default:
+            log("认证通道回了未知包：\(data.hexText)")
         }
+    }
+
+    private func markAuthenticated() {
+        cancelAuthTimeout()
+        authState = .authenticated
+        if let target = currentAuthChar {
+            AuthKeyStore.shared.authChannelID = target.uuid.uuidString
+            authChannelName = short(target.uuid)
+        }
+        log("🔓 认证通过（通道 \(authChannelName)），现在去点「开始试探矩阵」")
+        gattReport = buildReport()
+    }
+
+    private func failAuthAndNext() {
+        cancelAuthTimeout()
+        let next = authIndex + 1
+        if next < authCandidates.count {
+            log("这条通道不通，换下一条（还有 \(authCandidates.count - next) 条）")
+        }
+        tryAuth(at: next)
+    }
+
+    // MARK: - 诊断
+
+    func refreshServices() {
+        guard let peripheral = connectedPeripheral else {
+            log("先连上手环")
+            return
+        }
+        characteristics = [:]
+        writeCharacteristicByService = [:]
+        writableChannelNames = []
+        authCandidates = []
+        authCandidateCount = 0
+        characteristicCount = 0
+        serviceCount = 0
+        state = .discovering
+        log("重新读取服务…")
+        peripheral.discoverServices(nil)
+    }
+
+    func buildReport() -> String {
+        var lines: [String] = []
+        lines.append("设备：\(connectedName ?? "未知")")
+        lines.append("服务 \(serviceCount) 个 / 特征值 \(characteristicCount) 个")
+        lines.append("候选认证通道 \(authCandidates.count) 条：")
+        for candidate in authCandidates {
+            lines.append("  - \(candidate.uuid.uuidString) [\(props(candidate.properties))]")
+        }
+        lines.append("认证状态：\(authState.text)\(authChannelName.isEmpty ? "" : "（\(authChannelName)）")")
+        lines.append("已试出可震通道：\(workingCandidate?.channel.rawValue ?? "无")")
+        lines.append("---------- 日志 ----------")
+        for line in logs {
+            lines.append("[\(line.time)] \(line.incoming ? "←" : "→") \(line.text)")
+        }
+        return lines.joined(separator: "\n")
     }
 }
